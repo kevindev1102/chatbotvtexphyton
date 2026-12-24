@@ -198,3 +198,30 @@ respuestas previas de la API. Se utiliza una ventana limitada para resolver segu
 como «dame más información» y evitar repetir detalles. No hay almacenamiento de chats.
 Si OpenAI falla o rechaza la respuesta, la API informa indisponibilidad sin devolver
 extractos legales. Los logs indican el tipo de fallo sin imprimir credenciales ni contexto.
+
+
+### Menú del operador y funciones activas
+
+Las consultas de productos siguen activas. Las opciones 1 a 5 del menú piden un
+producto de la categoría elegida; 6 devuelve `esTransferencia: true`; 7 devuelve
+`regresarMenuPrincipal: true`, con `esTransferencia` y `esDespedida` en `false`.
+`SodimacHandler` debe procesar ese nuevo booleano para regresar al menú principal.
+Envía el menú inicial y los mensajes de usuario/asistente en `historial`.
+
+CES y segmento están temporalmente desactivados por defecto, sin borrar sus datos:
+
+```dotenv
+SODIMAC_CES_ENABLED=false
+SODIMAC_SEGMENT_ENABLED=false
+```
+
+Para reactivarlos más adelante, cambia el indicador correspondiente a `true` y
+recrea la API. Para desplegar este cambio basta con:
+
+```bash
+cd /root/chatbotvtexphyton
+git pull --ff-only
+docker compose up -d --build chatbot-api
+```
+
+No es necesario reindexar el PDF ni modificar PostgreSQL.

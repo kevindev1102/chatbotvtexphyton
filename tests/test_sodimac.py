@@ -7,6 +7,7 @@ import pytest
 import respx
 from fastapi.testclient import TestClient
 
+from app.config import SodimacFeatures
 from app.errors import ExternalServiceError
 from app.main import app
 from app.sodimac import (
@@ -72,7 +73,9 @@ def service():
         render=QdrantDocuments.render,
         close=lambda: None,
     )
-    return SodimacChatService(catalog, SimpleNamespace(enabled=False), documents)
+    return SodimacChatService(
+        catalog, SimpleNamespace(enabled=False), documents, features=SodimacFeatures(True, True)
+    )
 
 
 def test_parser_keeps_conditional_prices_and_deduplicates():

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 import psycopg
 import pytest
 
+from app.config import SodimacFeatures
 from app.errors import ExternalServiceError
 from app.sodimac import SEGMENT_PROMPT, SodimacChatService, SodimacRequest
 from app.sodimac_customers import CesCustomers, CustomerSettings
@@ -16,6 +17,7 @@ def service(segment="ORO"):
         SimpleNamespace(enabled=False),
         SimpleNamespace(search=AsyncMock(return_value=[])),
         customers,
+        features=SodimacFeatures(True, True),
     )
     return chat, customers
 

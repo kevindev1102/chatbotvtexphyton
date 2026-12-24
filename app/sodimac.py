@@ -11,12 +11,22 @@ from openai import OpenAIError
 from pydantic import BaseModel, Field, ValidationError
 
 from app.ai import OpenAIService
+from app.config import SodimacFeatures
 from app.errors import ExternalServiceError
 from app.intent import normalize
 from app.models import ChatRequest, ChatResponse, HistoryMessage
 from app.sodimac_catalog import SodimacCatalog
 from app.sodimac_customers import CesCustomers
 from app.sodimac_documents import customer_text, terms
+from app.sodimac_menu import (
+    CATEGORIES,
+    MAIN_MENU_REPLY,
+    category_context,
+    menu_option,
+    numeric_option,
+    product_names,
+    wants_main_menu,
+)
 from app.sodimac_vectors import DOCUMENT_REPLY_PREFIXES, QdrantDocuments
 
 SEGMENT_PROMPT = "😊 Para consultar tu segmento, envíame tu número de documento (DNI o CE)."
@@ -37,6 +47,8 @@ class SodimacIntent(StrEnum):
     CONSULTAR_CARACTERISTICAS = "CONSULTAR_CARACTERISTICAS"
     CONSULTAR_DOCUMENTO = "CONSULTAR_DOCUMENTO"
     CONSULTAR_SEGMENTO = "CONSULTAR_SEGMENTO"
+    MENU_PRINCIPAL = "MENU_PRINCIPAL"
+    SELECCIONAR_CATEGORIA = "SELECCIONAR_CATEGORIA"
     ACLARACION_REQUERIDA = "ACLARACION_REQUERIDA"
 
 
@@ -50,6 +62,7 @@ class SodimacRequest(ChatRequest):
 
 class SodimacResponse(ChatResponse):
     intencion: SodimacIntent
+    regresar_menu_principal: bool = Field(default=False, alias="regresarMenuPrincipal")
 
 
 class DocumentPoint(BaseModel):
@@ -85,6 +98,11 @@ Destino producto: búsqueda, precio, stock o características de productos del h
 Consulta contiene solo el producto/marca/modelo buscado, conservando sus números.
 Resuelve ese/la segunda/ese modelo usando los nombres exactos en el historial.
 Una nueva consulta explícita tiene prioridad sobre el historial.
+El menú del operador tiene categorías: 1 tecnología y entretenimiento, 2 línea blanca y cocina,
+3 muebles/organización/decoración, 4 herramientas y construcción, 5 patio y jardín.
+Usa la categoría elegida como contexto, no como un producto. Si falta el producto concreto,
+usa aclaracion. Nunca busques por el número de una opción. Si ya hay una lista de productos,
+el número se refiere a ese producto. No inventes un producto a partir de una marca ambigua.
 Destino documento: preguntas sobre CES, inscripción, categorías, beneficios, descuentos,
 capacitaciones, privacidad y términos del PDF. Consulta debe resolver referencias al historial.
 Destino aclaracion: preguntas ajenas a productos Sodimac o al documento, o sin referente claro.
@@ -151,11 +169,25 @@ def is_farewell(message: str) -> bool:
 
 
 class SodimacChatService:
-    def __init__(self, catalog: SodimacCatalog, ai: OpenAIService, documents=None, customers=None):
+    def __init__(
+        self, catalog: SodimacCatalog, ai: OpenAIService, documents=None, customers=None, features=None
+    ):
+        self.features = features if features is not None else SodimacFeatures.load()
         self.customers = customers if customers is not None else CesCustomers()
         self.catalog = catalog
         self.ai = ai
         self.documents = documents if documents is not None else QdrantDocuments()
+
+    def _scope_question(self) -> str:
+        if self.features.ces_enabled:
+            return "¿Qué producto de Sodimac o información del CES deseas consultar?"
+        return "😊 ¿Qué producto de Sodimac estás buscando? Puedo ayudarte con precios, características y disponibilidad."
+
+    def _paused_feature(self) -> SodimacResponse:
+        return SodimacResponse(
+            intencion=SodimacIntent.ACLARACION_REQUERIDA,
+            respuesta="Por ahora puedo ayudarte con productos de Sodimac: búsqueda, precios, características y disponibilidad. 😊 También puedes escribir 6 para hablar con un asesor o 7 para volver al menú principal.",
+        )
 
     @staticmethod
     def _goodbye() -> SodimacResponse:
@@ -174,7 +206,7 @@ class SodimacChatService:
         )
 
     @staticmethod
-    def _local(request: ChatRequest) -> SodimacAnalysis:
+    def _local(request: ChatRequest, ces_enabled: bool = True) -> SodimacAnalysis:
         message = normalize(request.mensaje).strip(" ¡!¿?.")
         query = request.mensaje
         # Resolve short follow-ups locally if AI is unavailable.
@@ -206,7 +238,7 @@ class SodimacChatService:
                         )
                         query = previous + " " + request.mensaje + " CES"
                         break
-                    names = re.findall(r"^(?:• |\*\d+\. )([^\n]+?)\*?$", item.contenido, re.MULTILINE)
+                    names = product_names(item.contenido)
                     if names:
                         index = 1 if re.search(r"\b(segundo|segunda)\b", message) else 0
                         if index < len(names):
@@ -216,12 +248,14 @@ class SodimacChatService:
                     query = item.contenido + " " + request.mensaje
                     break
         doc_context = normalize(query)
-        if re.search(
+        document_pattern = (
             r"\b(ces|circulo|especialistas|pdf|documento|inscrib\w*|inscrip\w*|afili\w*|"
             r"socio\w*|plata|oro|black|capacit\w*|privacidad|datos personales|"
-            r"terminos|beneficios|descuentos|alquiler|inscripcion|registro|garantia de alquiler)\b",
-            doc_context,
-        ):
+            r"terminos|beneficios|descuentos|alquiler|inscripcion|registro|garantia de alquiler)\b"
+            if ces_enabled
+            else r"\b(ces|circulo de especialistas|programa de especialistas|inscrib\w*|inscrip\w*|afili\w*)\b"
+        )
+        if re.search(document_pattern, doc_context):
             return SodimacAnalysis(destino="documento", consulta=query[:200], intencion="CONSULTAR_DOCUMENTO")
         intent = "BUSCAR_PRODUCTO"
         if re.search(r"\b(precio|cuesta|cuestan|cuanto)\b", message):
@@ -303,6 +337,8 @@ class SodimacChatService:
         return DOCUMENT_UNAVAILABLE
 
     async def _answer_document(self, request: ChatRequest, query: str) -> SodimacResponse:
+        if not self.features.ces_enabled:
+            return self._paused_feature()
         try:
             candidates = await self.documents.search(query, limit=3)
         except ExternalServiceError:
@@ -378,6 +414,8 @@ class SodimacChatService:
         numbers = re.findall(r"(?<![a-z0-9])\d{8,20}(?![a-z0-9])", message)
         if not explicit and not (pending and (labeled or bare)):
             return None
+        if not self.features.segment_enabled:
+            return self._paused_feature()
         document = labeled.group(1) if labeled else (bare.group(0) if pending and bare else None)
         if document is None and len(numbers) == 1:
             document = numbers[0]
@@ -396,10 +434,44 @@ class SodimacChatService:
         )
 
     async def process(self, request: ChatRequest) -> SodimacResponse:
+        # Returning to the operator's menu starts a new context if old history is resent.
+        for index in range(len(request.historial) - 1, -1, -1):
+            item = request.historial[index]
+            if item.openai_role() == "assistant" and item.contenido == MAIN_MENU_REPLY:
+                request = request.model_copy(update={"historial": request.historial[index + 1 :]})
+                break
         message = normalize(request.mensaje).strip(" ¡!¿?.")
         last_assistant = next(
             (h.contenido for h in reversed(request.historial) if h.openai_role() == "assistant"), ""
         )
+        option = menu_option(request.mensaje)
+        if option == "7" or wants_main_menu(request.mensaje):
+            return SodimacResponse(
+                intencion=SodimacIntent.MENU_PRINCIPAL,
+                respuesta=MAIN_MENU_REPLY,
+                regresar_menu_principal=True,
+            )
+        if option == "6":
+            return self._transfer()
+        names = product_names(last_assistant) if numeric_option(request.mensaje) else []
+        selected_product = (
+            names[int(option) - 1] if option in CATEGORIES and int(option) <= len(names) else None
+        )
+        if option in CATEGORIES and not selected_product:
+            if names:
+                return SodimacResponse(
+                    intencion=SodimacIntent.ACLARACION_REQUERIDA,
+                    respuesta="😊 Ese número no aparece en la lista. Dime el nombre o el número de uno de los productos mostrados.",
+                )
+            return SodimacResponse(
+                intencion=SodimacIntent.SELECCIONAR_CATEGORIA,
+                respuesta=CATEGORIES[option].prompt,
+            )
+        if numeric_option(request.mensaje) is not None and option is None:
+            return SodimacResponse(
+                intencion=SodimacIntent.ACLARACION_REQUERIDA,
+                respuesta="😊 Elige una opción del 1 al 7 o escribe el nombre del producto que buscas.",
+            )
         if is_farewell(request.mensaje):
             return self._goodbye()
         segment_response = await self._segment(request, last_assistant)
@@ -410,36 +482,50 @@ class SodimacChatService:
                 return self._transfer()
             return SodimacResponse(
                 intencion=SodimacIntent.ACLARACION_REQUERIDA,
-                respuesta="¿Sobre qué producto o consulta del CES deseas continuar?",
+                respuesta=self._scope_question(),
             )
         if re.search(r"\b(asesor|humano|persona)\b", message) and not re.search(r"\bno\b", message):
             return self._transfer()
         if message in {"hola", "buenos dias", "buenas tardes", "buenas noches", "buenas"}:
             return SodimacResponse(
                 intencion=SodimacIntent.SALUDO,
-                respuesta="¡Hola! Puedo ayudarte con productos de Sodimac Perú y consultas del Círculo de Especialistas. ¿Qué necesitas?",
+                respuesta="¡Hola! Soy Sodi, tu asesor virtual de Sodimac Perú. 🏡 " + self._scope_question(),
             )
         if message in {"no", "no gracias", "no estoy interesado"}:
             return SodimacResponse(
                 intencion=SodimacIntent.ACLARACION_REQUERIDA,
-                respuesta="De acuerdo. ¿Deseas consultar otro producto o información del CES?",
+                respuesta="De acuerdo. " + self._scope_question(),
             )
 
-        analysis = self._local(request)
+        analysis = (
+            SodimacAnalysis(
+                destino="producto", consulta=selected_product, intencion="CONSULTAR_CARACTERISTICAS"
+            )
+            if selected_product
+            else self._local(request, self.features.ces_enabled)
+        )
         if analysis.destino == "documento":
             return await self._answer_document(request, analysis.consulta)
-        if self.ai.enabled:
+        if self.ai.enabled and not selected_product:
             try:
                 async with asyncio.timeout(6):
                     response = await self.ai.client.responses.parse(
                         model=self.ai.model,
-                        instructions=ROUTING_PROMPT,
+                        instructions=ROUTING_PROMPT
+                        + (
+                            "\nLas consultas CES y segmentos están desactivadas; si las solicitan usa aclaracion."
+                            if not self.features.ces_enabled
+                            else ""
+                        ),
                         input=[
                             *self._ai_history(request),
                             {
                                 "role": "user",
                                 "content": json.dumps(
-                                    {"pregunta": request.mensaje},
+                                    {
+                                        "pregunta": request.mensaje,
+                                        "categoria": category_context(request.historial),
+                                    },
                                     ensure_ascii=False,
                                 ),
                             },
@@ -459,7 +545,7 @@ class SodimacChatService:
         if analysis.destino == "aclaracion" or not analysis.consulta.strip():
             return SodimacResponse(
                 intencion=SodimacIntent.ACLARACION_REQUERIDA,
-                respuesta="¿Qué producto de Sodimac o información del CES deseas consultar?",
+                respuesta=self._scope_question(),
             )
         intent = SodimacIntent(analysis.intencion)
         if intent not in {

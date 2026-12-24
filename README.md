@@ -168,7 +168,8 @@ Las pruebas unitarias no consumen VTEX, Coolbox ni OpenAI.
 
 El nuevo `POST /api/chatsodimac` funciona de forma independiente de `POST /api/chat`.
 Acepta `mensaje`, `historial` opcional y el mismo formato de respuesta:
-`respuesta`, `intencion`, `imagen` opcional, `esTransferencia` y `esDespedida`.
+`respuesta`, `intencion`, `imagen` opcional, `esTransferencia`, `esDespedida` y
+`regresarMenuPrincipal` (siempre booleano, por defecto `false`).
 Conserva los últimos 10 mensajes. En este endpoint cada mensaje del historial admite
 hasta 20.000 caracteres para poder reenviar extractos completos del PDF.
 
@@ -178,19 +179,43 @@ curl -X POST http://localhost:8080/api/chatsodimac \
   -d '{"mensaje":"Busco un taladro Bosch","historial":[]}'
 ```
 
+El menú enviado por el operador se interpreta sin llamadas a IA ni búsquedas:
+
+| Opción | Acción |
+| --- | --- |
+| 1 | Tecnología y entretenimiento: solicita un producto concreto |
+| 2 | Línea blanca y cocina: solicita un producto concreto |
+| 3 | Muebles, organización y deco: solicita un producto concreto |
+| 4 | Herramientas y construcción: solicita un producto concreto |
+| 5 | Patio y jardín: solicita un producto concreto |
+| 6 | Asesor: devuelve `esTransferencia: true` |
+| 7 | Menú principal: devuelve `regresarMenuPrincipal: true` |
+
+Las opciones 1 a 5 devuelven intención `SELECCIONAR_CATEGORIA`. Tras mostrar productos
+numerados, un número del 1 al 5 selecciona el producto para consultar sus características,
+sin cambiar la categoría. También acepta «menú principal» y «volver al menú principal».
+La API devuelve la señal; `SodimacHandler` debe cambiar al handler del menú principal.
+El cliente debe incluir en `historial` el menú inicial y los mensajes posteriores para
+conservar el contexto. No se guarda estado de la conversación en el servidor.
+
+**CES y consulta de segmento están pausados por defecto**. No se consulta Qdrant ni
+PostgreSQL al solicitar esas funciones. Para reactivarlas después, configura
+`SODIMAC_CES_ENABLED=true` y/o `SODIMAC_SEGMENT_ENABLED=true` en `.env` y recrea
+`chatbot-api`. El índice PDF, las credenciales y los datos se conservan.
+
 - Catálogo: consulta HTML público únicamente en `https://www.sodimac.com.pe/sodimac-pe/`.
   Extrae datos estructurados de las páginas de búsqueda y fichas de producto, sin
   ejecutar JavaScript ni seguir redirecciones a otros dominios. Los enlaces de imagen
   publicados por la página se devuelven desde `media.sodimac.com.pe`; no se descargan.
 - Precios: distingue internet, oferta, regular y tarjeta CMR; conserva la indicación de
-  precio tachado. No calcula descuentos ni inventa precios ausentes. Incluye enlace de
-  fuente y vendedor, ya que la página también publica productos de terceros.
+  precio tachado. No calcula descuentos ni inventa precios ausentes. Incluye el
+  vendedor, ya que la página también publica productos de terceros; no muestra enlaces de fuente.
 - Stock: este flujo no verifica inventario por tienda ni cantidad de unidades. La
   ubicación es aceptada por compatibilidad, pero no se usa para calcular stock o envío.
 - Productos: ofrece hablar con un asesor y activa `esTransferencia` cuando el cliente
   lo solicita o acepta la oferta del último mensaje del asistente. La aplicación que
   consume la API debe ejecutar la transferencia real; el backend devuelve la señal.
-- Documento: se procesa desde `documents/sodimac/ces.pdf` mediante
+- Documento (opcional, pausado): se procesa desde `documents/sodimac/ces.pdf` mediante
   `python -m app.sodimac_index`. Extrae el texto de cada versión y usa OCR en páginas
   con imágenes o sin texto seleccionable. Guarda embeddings multilingües locales,
   fragmentos y metadatos en Qdrant. La intención es `CONSULTAR_DOCUMENTO`;

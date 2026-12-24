@@ -104,3 +104,17 @@ class Settings:
             rate_limit_requests=int(env.get("RATE_LIMIT_REQUESTS", "30")),
             rate_limit_window_seconds=int(env.get("RATE_LIMIT_WINDOW_SECONDS", "60")),
         )
+
+
+@dataclass(frozen=True)
+class SodimacFeatures:
+    ces_enabled: bool = False
+    segment_enabled: bool = False
+
+    @classmethod
+    def load(cls):
+        env = _environment()
+        return cls(
+            ces_enabled=env.get("SODIMAC_CES_ENABLED", "false").lower() in {"true", "1", "yes"},
+            segment_enabled=env.get("SODIMAC_SEGMENT_ENABLED", "false").lower() in {"true", "1", "yes"},
+        )
